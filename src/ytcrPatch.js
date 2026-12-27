@@ -22,6 +22,10 @@
 //    TV (nowPlaying fields and timing, getPartyGamesMode, getSubtitlesTrack, audio track and
 //    quality, the "mus" capability), a TV's deviceInfo and client version, the TV app's screen
 //    name (lb-v4), mdxVersion 3, and one session for both apps.
+// 9-11. No Internet. A session whose refresh failed was ended, then marked running again, and its
+//    goodbye message was retried with another refresh: about 40 rounds a second, for as long as the
+//    connection was down (seen 27 December 2026). An ended session now stays ended; devices.js
+//    starts a new receiver later.
 //
 // Run as `node src/ytcrPatch.js` by `npm install`/`npm ci` (postinstall) and in the Docker
 // build; index.js checks at start that it was. Idempotent. If the library changed so that a
@@ -154,6 +158,50 @@ export const PATCHES = [
         };
 `,
     add: (marker) => `        ${marker} if (this.screenIdSecret) Object.assign(commonParams, { screenIdSecret: this.screenIdSecret, enforce_screen_id_secret_validation: 'true' });
+`,
+  },
+  {
+    name: 'an ended session is not refreshed',
+    file: ['lib', 'app', 'Session.js'],
+    marker: '/* tube2upnp: no refresh after end() */',
+    requires: '_Session_refreshLoungeToken = async function',
+    anchor: `    __classPrivateFieldSet(this, _Session_status, 'refreshing', "f");
+`,
+    replace: (marker) => `    ${marker} if ([STATUSES.STOPPED, STATUSES.STOPPING].includes(__classPrivateFieldGet(this, _Session_status, "f"))) {
+        return;
+    }
+    __classPrivateFieldSet(this, _Session_status, 'refreshing', "f");
+`,
+  },
+  {
+    name: 'a refresh that ended the session does not mark it running again',
+    file: ['lib', 'app', 'Session.js'],
+    marker: '/* tube2upnp: the refresh failed and ended the session */',
+    requires: '_Session_refreshLoungeToken = async function',
+    anchor: `        oldRPC.removeAllListeners();
+        oldRPC.close();
+    }
+`,
+    replace: (marker) => `        oldRPC?.removeAllListeners();
+        oldRPC?.close();
+    }
+    ${marker} if ([STATUSES.STOPPED, STATUSES.STOPPING].includes(__classPrivateFieldGet(this, _Session_status, "f"))) {
+        __classPrivateFieldGet(this, _Session_taskQueue, "f").setAutoStart(true); // end() waits for its goodbye message
+        return;
+    }
+`,
+  },
+  {
+    name: 'a message that fails while the session is ending is dropped',
+    file: ['lib', 'app', 'Session.js'],
+    marker: '/* tube2upnp: no retry while ending */',
+    requires: '_Session_createSendMessageTask = function',
+    anchor: `            const smTask = task;
+`,
+    add: (marker) => `            ${marker} if ([STATUSES.STOPPED, STATUSES.STOPPING].includes(__classPrivateFieldGet(this, _Session_status, "f"))) {
+                smTask.cancel();
+                return;
+            }
 `,
   },
 ];

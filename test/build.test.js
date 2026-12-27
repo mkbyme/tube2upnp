@@ -120,3 +120,40 @@ test('yt-cast-receiver: the screen gets an id with a secret and sends the secret
   assert.equal(new URLSearchParams(params.toQueryString('rpc')).get('screenIdSecret'), 's3cr+t=');
   assert.equal(new URLSearchParams(params.toQueryString('sendMessage')).get('screenIdSecret'), 's3cr+t=');
 });
+
+test('yt-cast-receiver: without Internet a session ends once instead of refreshing in a loop', async () => {
+  const { default: Session } = await import(libFile(['lib', 'app', 'Session.js']));
+  const quiet = { error() {}, warn() {}, info() {}, debug() {}, setLevel() {} };
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  let offline = false;
+  let rpc;
+  globalThis.fetch = async (url) => {
+    calls++;
+    if (offline) throw new TypeError('fetch failed');
+    if (/generate_screen_id/.test(url)) return new Response('{"screenId":"abc","screenIdSecret":"s"}');
+    if (/get_lounge_token_batch/.test(url)) {
+      return new Response(JSON.stringify({ screens: [{ screenId: 'abc', loungeToken: 't', expiration: Date.now() + 9e8, refreshIntervalInMillis: 9e8 }] }));
+    }
+    if (/RID=rpc/.test(url)) return new Response(new ReadableStream({ start(c) { rpc = c; } }));
+    const m = '[[0,["c","sid","",8]],[1,["S","gsid"]]]\n';
+    return new Response(`${m.length}\n${m}`);
+  };
+  const session = new Session({
+    client: { name: 'YouTube', theme: 'cl', key: 'cl' }, logger: quiet,
+    screenName: 'n', screenApp: 'ytcr', brand: 'b', model: 'm',
+  });
+  try {
+    await session.begin();
+    offline = true;
+    calls = 0;
+    const ended = new Promise((resolve) => { session.on('terminate', resolve); });
+    rpc.close(); // YouTube's long-lived connection drops, and nothing can be reached any more
+    const err = await Promise.race([ended, new Promise((r) => { setTimeout(r, 3000, 'timeout').unref(); })]);
+    assert.notEqual(err, 'timeout', 'terminate is emitted, so the receiver gets replaced');
+    await new Promise((r) => { setTimeout(r, 500); });
+    assert.ok(calls < 12, `${calls} requests while offline`);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
